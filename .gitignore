@@ -1,0 +1,38 @@
+
+# Frontend dependencies
+node_modules/
+dist/
+build/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Credentials
+*serviceAccount*.json
+firebase-adminsdk*.json
+*.pem
+*.key
+token_cache*
+msal_cache*
+
+# Database and logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
