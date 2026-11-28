@@ -1027,7 +1027,16 @@ def schedule_feedback_delivery_endpoint(request: FeedbackDeliveryRequest, author
             feedback_url=request.feedbackUrl,
         )
     except ValueError as exc:
+        print("[Feedback Scheduler] Validation error:", str(exc))
         raise HTTPException(status_code=400, detail=str(exc))
+
+    except RuntimeError as exc:
+        print("[Feedback Scheduler] Runtime error:", str(exc))
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    except Exception as exc:
+        print("[Feedback Scheduler] Unexpected error:", repr(exc))
+        raise HTTPException(status_code=500, detail="Unexpected feedback scheduling error.")
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
