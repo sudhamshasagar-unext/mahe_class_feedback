@@ -93,6 +93,7 @@ class FeedbackDeliveryRequest(BaseModel):
     chatId: str = Field(..., min_length=1)
     sessionName: str = Field(..., min_length=1)
     sessionDateTime: str = Field(..., min_length=1)
+    sessionEndDateTime: str = Field(..., min_length=1)
     feedbackUrl: str = Field(..., min_length=1)
 
 
@@ -1024,6 +1025,7 @@ def schedule_feedback_delivery_endpoint(request: FeedbackDeliveryRequest, author
             chat_id=request.chatId,
             session_name=request.sessionName,
             session_start=request.sessionDateTime,
+            session_end=request.sessionEndDateTime,
             feedback_url=request.feedbackUrl,
         )
     except ValueError as exc:

@@ -1,7 +1,7 @@
 
 const API_BASE_URL = (
   import.meta.env.VITE_TEAMS_ATTENDANCE_API_URL ||
-  "http://localhost:8000"
+  "https://mahe-class-feedback.onrender.com"
 ).replace(/\/+$/, "");
 
 // -----------------------------------------------------

@@ -18,6 +18,7 @@ import msal
 import firebase_admin
 from firebase_admin import credentials, firestore
 from cryptography.fernet import Fernet
+from urllib.parse import urlparse
 
 GRAPH = "https://graph.microsoft.com/v1.0"
 SCOPES = ["User.Read", "ChatMessage.Send", "OnlineMeetings.Read", "OnlineMeetings.ReadWrite"]
@@ -221,22 +222,38 @@ def _parse_datetime(value):
     return parsed.astimezone(timezone.utc)
 
 
-def create_feedback_job(session_id, chat_id, session_name, session_start, feedback_url):
+
+
+def create_feedback_job(session_id, chat_id, session_name, session_start, session_end, feedback_url):
     if not chat_id.strip():
-        raise ValueError("Meeting chat ID is missing. The meeting lookup must return chatInfo.threadId.")
-    if not feedback_url.startswith("https://"):
-        raise ValueError("Feedback URL must be an HTTPS link.")
+        raise ValueError(
+            "Meeting chat ID is missing. The meeting lookup must return chatInfo.threadId."
+        )
+
+    parsed_url = urlparse(feedback_url)
+    is_https = parsed_url.scheme == "https"
+    is_local_http = parsed_url.scheme == "http" and parsed_url.hostname in ("localhost", "127.0.0.1")
+    if not (is_https or is_local_http):
+        raise ValueError("Feedback URL must be HTTPS, except localhost URLs used for local testing.")
+
     start = _parse_datetime(session_start)
-    send_at = start - timedelta(minutes=10)
+    end = _parse_datetime(session_end)
+    if end <= start:
+        raise ValueError("sessionEndDateTime must be later than sessionDateTime.")
+
+    send_at = end - timedelta(minutes=10)
     now = datetime.now(timezone.utc)
-    if send_at < now and start > now:
+    if end <= now:
+        raise ValueError("The session end time has already passed; no chat message was scheduled.")
+    # If this workflow is run within the final 10 minutes, send as soon as possible.
+    if send_at < now:
         send_at = now
-    if start <= now:
-        raise ValueError("The session start time has already passed; no chat message was scheduled.")
+
     ref = _db().collection(JOBS_COLLECTION).document(session_id)
     existing = ref.get()
     old = existing.to_dict() if existing.exists else {}
     status = "sent" if old.get("status") == "sent" else "scheduled"
+
     data = {
         "id": session_id,
         "sessionId": session_id,
@@ -244,6 +261,7 @@ def create_feedback_job(session_id, chat_id, session_name, session_start, feedba
         "sessionName": session_name,
         "feedbackUrl": feedback_url,
         "sessionStartUtc": start.isoformat(),
+        "sessionEndUtc": end.isoformat(),
         "sendAtUtc": send_at.isoformat(),
         "status": status,
         "attempts": int(old.get("attempts", 0)),
@@ -252,8 +270,14 @@ def create_feedback_job(session_id, chat_id, session_name, session_start, feedba
         "lastError": None,
     }
     ref.set(data)
-    return {"success": True, "jobId": session_id, "status": status, "sendAt": send_at.isoformat(), "sessionStart": start.isoformat()}
-
+    return {
+        "success": True,
+        "jobId": session_id,
+        "status": status,
+        "sendAt": send_at.isoformat(),
+        "sessionStart": start.isoformat(),
+        "sessionEnd": end.isoformat(),
+    }
 
 def get_feedback_scheduler_status():
     counts = {}
@@ -280,7 +304,29 @@ def _send_chat_message(job):
     endpoint = f"{GRAPH}/chats/{chat_id}/messages"
     safe_name = html.escape(job["sessionName"])
     safe_url = html.escape(job["feedbackUrl"], quote=True)
-    payload = {"body": {"contentType": "html", "content": f"<p>Feedback form for <b>{safe_name}</b> is now available.</p><p><a href=\"{safe_url}\">Submit session feedback</a></p>"}}
+    payload = {
+        "body": {
+            "contentType": "html",
+            "content": (
+                '<p><at id="0">Everyone</at></p>'
+                f"<p>Feedback form for <b>{safe_name}</b> is now available.</p>"
+                f'<p><a href="{safe_url}">Submit session feedback</a></p>'
+            ),
+        },
+        "mentions": [
+            {
+                "id": 0,
+                "mentionText": "Everyone",
+                "mentioned": {
+                    "conversation": {
+                        "id": job["chatId"],
+                        "displayName": "Everyone",
+                        "conversationIdentityType": "chat",
+                    }
+                },
+            }
+        ],
+    }
     response = requests.post(endpoint, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, json=payload, timeout=30)
     if response.status_code != 201:
         raise RuntimeError(f"Microsoft Graph chat message failed ({response.status_code}): {response.text[:1200]}")

@@ -51,6 +51,7 @@ const PUBLIC_SESSIONS = "mahePublicFeedbackSessions";
 const REQUIRED_COLUMNS = [
   "Date",
   "Time",
+  "End Time",
   "Course",
   "Batch",
   "Sem",
@@ -64,7 +65,8 @@ const BASE_URL = (
 ).replace(/\/+$/, "");
 
 const API_BASE_URL = (
-  import.meta.env.VITE_TEAMS_ATTENDANCE_API_URL || "http://localhost:8000"
+  import.meta.env.VITE_TEAMS_ATTENDANCE_API_URL ||
+  "https://mahe-class-feedback.onrender.com"
 ).replace(/\/+$/, "");
 
 function parseDatePart(value) {
@@ -173,9 +175,9 @@ function createToken() {
 function downloadTemplate() {
   const worksheet = XLSX.utils.aoa_to_sheet([
     REQUIRED_COLUMNS,
-    ["20-11-2026", "7.00 PM. to 9.00 PM.", "Machine Learning Methods", "8", "2", "Dr. Faculty Name", "https://teams.microsoft.com/l/meetup-join/...", "webinar-owner@university.edu"],
+    ["15-12-2026", "7:00 PM", "9:00 PM", "Machine Learning Methods", "8", "2", "Dr. Faculty Name", "https://teams.microsoft.com/l/meetup-join/REPLACE_WITH_REAL_MEETING_LINK", "webinar-owner@university.edu"],
   ]);
-  worksheet["!cols"] = [{ wch: 16 }, { wch: 25 }, { wch: 38 }, { wch: 14 }, { wch: 12 }, { wch: 28 }, { wch: 65 }, { wch: 36 }];
+  worksheet["!cols"] = [{ wch: 16 }, { wch: 16 }, { wch: 16 }, { wch: 38 }, { wch: 14 }, { wch: 12 }, { wch: 28 }, { wch: 65 }, { wch: 36 }];
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, "Sessions");
   XLSX.writeFile(workbook, "MAHE_Feedback_Session_Template.xlsx");
@@ -429,7 +431,8 @@ export default function Sessions() {
       };
 
       const parsedRows = rawRows.map((row, index) => {
-        const date = parseSessionDateTime(getCell(row, "Date"), getCell(row, "Time"));
+        const date = parseSessionDateTime(getCell(row, "Date"), getCell(row, "Time", "Start Time"));
+        const endDate = parseSessionDateTime(getCell(row, "Date"), getCell(row, "End Time", "Session End Time"));
         const sessionName = String(getCell(row, "Course", "Course Name") || "").trim();
         const program = String(getCell(row, "Program", "Program Name") || "").trim();
         const batch = String(getCell(row, "Batch") ?? "").trim();
@@ -439,7 +442,11 @@ export default function Sessions() {
         const webinarId = String(getCell(row, "Webinar ID", "Co-organizer Email") || "").trim();
 
         const rowErrors = [];
-        if (!date) rowErrors.push("Invalid Date/Time");
+        if (!date) rowErrors.push("Invalid Date/Start Time");
+        if (!endDate) rowErrors.push("Invalid End Time");
+        if (date && endDate && endDate.getTime() <= date.getTime()) {
+          rowErrors.push("End Time must be later than Start Time");
+        }
         if (!sessionName) rowErrors.push("Missing Course");
         if (!batch) rowErrors.push("Missing Batch");
         if (!semester) rowErrors.push("Missing Sem");
@@ -457,6 +464,7 @@ export default function Sessions() {
         return {
           rowNumber: index + 2,
           sessionDateTime: date ? date.toISOString() : "",
+          sessionEndDateTime: endDate ? endDate.toISOString() : "",
           sessionName,
           program,
           batch,
@@ -526,6 +534,9 @@ export default function Sessions() {
 
         const backendSession = {
           Date: row.sessionDateTime,
+          "End Time": row.sessionEndDateTime,
+          sessionDateTime: row.sessionDateTime,
+          sessionEndDateTime: row.sessionEndDateTime,
           Course: row.sessionName,
           Batch: row.batch,
           Sem: row.semester,
@@ -610,6 +621,7 @@ export default function Sessions() {
           firestoreBatch.set(sessionRef, {
             batchId,
             sessionDateTime: row.sessionDateTime,
+            sessionEndDateTime: row.sessionEndDateTime,
             expiresAt,
             sessionName: row.sessionName,
             program: row.program,
@@ -636,6 +648,7 @@ export default function Sessions() {
             semester: row.semester,
             facultyName: row.facultyName,
             sessionDateTime: row.sessionDateTime,
+            sessionEndDateTime: row.sessionEndDateTime,
             expiresAt,
             status: "active",
             questionSnapshot,
@@ -647,7 +660,7 @@ export default function Sessions() {
         await firestoreBatch.commit();
 
         // Queue the chat message after both feedback documents are safely committed.
-        // The backend persists this job in Firestore and sends it at session start - 10 min.
+        // The backend persists this job in Firestore and sends it at session end - 10 min.
         for (const row of chunk) {
           const generated = generatedMap.get(row.rowNumber);
           const chatId = row.meetingSettingsResult?.chatThreadId || "";
@@ -671,6 +684,7 @@ export default function Sessions() {
                 chatId,
                 sessionName: row.sessionName,
                 sessionDateTime: row.sessionDateTime,
+                sessionEndDateTime: row.sessionEndDateTime,
                 feedbackUrl: generated.feedbackUrl,
               }),
             });
@@ -1038,7 +1052,7 @@ export default function Sessions() {
                       <tr key={row.rowNumber} className="hover:bg-slate-50/50">
                         <td className="p-2.5 text-slate-400">{row.rowNumber}</td>
                         <td className="p-2.5 text-slate-600 whitespace-nowrap">
-                          {row.sessionDateTime ? new Date(row.sessionDateTime).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "—"}
+                          {row.sessionDateTime ? `${new Date(row.sessionDateTime).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} – ${row.sessionEndDateTime ? new Date(row.sessionEndDateTime).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" }) : "End time missing"}` : "—"}
                         </td>
                         <td className="p-2.5 font-medium text-slate-900">{row.sessionName}</td>
                         <td className="p-2.5 text-slate-600">{row.batch} (Sem {row.semester})</td>
