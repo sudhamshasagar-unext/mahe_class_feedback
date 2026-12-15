@@ -1050,8 +1050,8 @@ def feedback_scheduler_status():
 
 @app.get("/api/mahe/feedback-scheduler/heartbeat")
 def feedback_scheduler_heartbeat():
-    # The Sessions page calls this while the operator has explicitly started
-    # delivery. It keeps Render awake and revives the worker after a cold start.
+    # The Sessions page calls this while queued feedback delivery is active.
+    # It keeps Render awake and revives the worker after a cold start.
     if get_scheduler_desired_state():
         try:
             start_feedback_scheduler()

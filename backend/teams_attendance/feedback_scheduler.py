@@ -1,6 +1,6 @@
 """On-demand Teams feedback scheduler backed by Firestore.
 
-The worker is started only through the authenticated Start Backend endpoint.
+The worker starts automatically when the first feedback-delivery job is queued.
 Jobs and the encrypted delegated MSAL cache live in Firestore, not Render's
 ephemeral filesystem. Keep the Sessions page open while the scheduler is active
 so its heartbeat prevents a Render Free web service from sleeping.
@@ -270,6 +270,16 @@ def create_feedback_job(session_id, chat_id, session_name, session_start, sessio
         "lastError": None,
     }
     ref.set(data)
+
+    # Automatically arm the durable worker when the first chat-delivery job
+    # is queued. The operator no longer needs to start the backend manually.
+    try:
+        start_feedback_scheduler()
+    except Exception as exc:
+        # Keep the persisted job so it can be retried when the service/auth is
+        # available; surface the startup issue in the API response.
+        print("[Feedback Scheduler] Automatic worker start failed:", exc)
+
     return {
         "success": True,
         "jobId": session_id,

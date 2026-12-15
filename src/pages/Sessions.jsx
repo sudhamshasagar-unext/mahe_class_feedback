@@ -24,6 +24,7 @@ import {
   FileSpreadsheet,
   Link2,
   Loader2,
+  MessageSquare,
   Search,
   Trash2,
   Upload,
@@ -33,8 +34,6 @@ import {
   ShieldAlert,
   UserRound,
   Power,
-  Play,
-  Square,
 } from "lucide-react";
 import {
   getMaheMicrosoftAccount,
@@ -265,18 +264,6 @@ export default function Sessions() {
     if (authResponse.ok) setBackgroundAuth(await authResponse.json());
   }
 
-  async function backendControlRequest(action) {
-    const user = auth.currentUser;
-    if (!user) throw new Error("Your application session has expired. Sign in again.");
-    const firebaseToken = await user.getIdToken();
-    const response = await fetch(`${API_BASE_URL}/api/mahe/feedback-scheduler/${action}`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${firebaseToken}` },
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || `Backend ${action} failed (${response.status}).`);
-    return data;
-  }
 
   useEffect(() => {
     refreshBackendStatus().catch((err) => console.warn("[Feedback backend status]", err));
@@ -302,62 +289,61 @@ export default function Sessions() {
     return () => { stopped = true; window.clearInterval(timer); };
   }, [backendState.desiredActive]);
 
-  async function handleStartBackend() {
-    setBackendBusy(true);
-    resetMessages();
-    try {
-      if (!backgroundAuth.connected) {
-        throw new Error("Connect background Microsoft Teams delivery first.");
-      }
-      const result = await backendControlRequest("start");
-      setBackendState(result);
-      setMessage("Feedback backend started. Keep this Sessions page open until all scheduled messages are sent.");
-    } catch (err) {
-      setError(err.message || "Could not start the feedback backend.");
-    } finally {
-      setBackendBusy(false);
-    }
-  }
-
-  async function handleStopBackend() {
-    setBackendBusy(true);
-    resetMessages();
-    try {
-      const result = await backendControlRequest("stop");
-      setBackendState(result);
-      setMessage("Feedback backend stopped.");
-    } catch (err) {
-      setError(err.message || "Could not stop the feedback backend.");
-      refreshBackendStatus().catch(() => {});
-    } finally {
-      setBackendBusy(false);
-    }
-  }
-
-  function handleBackgroundTeamsConnect() {
+  // First-time background Teams authorization is launched automatically
+  // from the main processing button. Once connected, this is reused.
+  async function ensureBackgroundTeamsConnected() {
+    // Reserve the popup synchronously during the main button click. The OAuth
+    // redirect is assigned only if the backend reports that auth is missing.
     const popup = window.open(
-      `${API_BASE_URL}/api/mahe/feedback-scheduler/auth/start`,
+      "about:blank",
       "maheTeamsBackgroundAuth",
       "width=600,height=750"
     );
     if (!popup) {
-      setError("Allow pop-ups for this site to connect background Teams delivery.");
-      return;
+      throw new Error(
+        "The browser blocked the Teams authorization popup. Allow pop-ups for this site and click the main processing button again."
+      );
     }
-    const poll = window.setInterval(async () => {
-      try {
+
+    try {
+      const initialResponse = await fetch(`${API_BASE_URL}/api/mahe/feedback-scheduler/auth/status`);
+      if (initialResponse.ok) {
+        const initialStatus = await initialResponse.json();
+        setBackgroundAuth(initialStatus);
+        if (initialStatus.connected) {
+          try { popup.close(); } catch { /* no-op */ }
+          return initialStatus;
+        }
+      }
+    } catch (statusError) {
+      console.warn("[Feedback scheduler auth status]", statusError);
+      // Continue to the OAuth endpoint; it may wake a sleeping Render service.
+    }
+
+    popup.location.href = `${API_BASE_URL}/api/mahe/feedback-scheduler/auth/start`;
+    setMessage("Complete the one-time Microsoft Teams delivery sign-in in the popup...");
+    const startedAt = Date.now();
+
+    try {
+      while (Date.now() - startedAt < 120000) {
+        await new Promise((resolve) => window.setTimeout(resolve, 2500));
         const response = await fetch(`${API_BASE_URL}/api/mahe/feedback-scheduler/auth/status`);
-        if (!response.ok) return;
+        if (!response.ok) continue;
         const status = await response.json();
         setBackgroundAuth(status);
+
         if (status.connected) {
-          window.clearInterval(poll);
-          setMessage(`Background Teams delivery connected${status.username ? `: ${status.username}` : "."}`);
-          try { popup.close(); } catch { /* popup may already be closed */ }
+          try { popup.close(); } catch { /* OAuth popup may already be closed */ }
+          return status;
         }
-      } catch { /* retry while the OAuth window is completing */ }
-    }, 3000);
-    window.setTimeout(() => window.clearInterval(poll), 2 * 60 * 1000);
+      }
+    } finally {
+      try { popup.close(); } catch { /* no-op */ }
+    }
+
+    throw new Error(
+      "Microsoft Teams delivery authorization was not completed within 2 minutes. Try the main processing button again."
+    );
   }
 
   async function handleMicrosoftSignIn() {
@@ -659,59 +645,6 @@ export default function Sessions() {
 
         await firestoreBatch.commit();
 
-        // Queue the chat message after both feedback documents are safely committed.
-        // The backend persists this job in Firestore and sends it at session end - 10 min.
-        for (const row of chunk) {
-          const generated = generatedMap.get(row.rowNumber);
-          const chatId = row.meetingSettingsResult?.chatThreadId || "";
-          if (!generated?.sessionId || !chatId) {
-            generatedMap.set(row.rowNumber, {
-              ...generated,
-              feedbackDeliveryStatus: "not_scheduled",
-              feedbackDeliveryError: "The Teams meeting did not return a chat thread ID.",
-            });
-            continue;
-          }
-          try {
-            const deliveryResponse = await fetch(`${API_BASE_URL}/api/mahe/feedback-scheduler/jobs`, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${accessToken}`,
-              },
-              body: JSON.stringify({
-                sessionId: generated.sessionId,
-                chatId,
-                sessionName: row.sessionName,
-                sessionDateTime: row.sessionDateTime,
-                sessionEndDateTime: row.sessionEndDateTime,
-                feedbackUrl: generated.feedbackUrl,
-              }),
-            });
-            const deliveryData = await deliveryResponse.json().catch(() => ({}));
-            if (!deliveryResponse.ok) throw new Error(deliveryData.detail || `HTTP ${deliveryResponse.status}`);
-            generatedMap.set(row.rowNumber, {
-              ...generated,
-              feedbackDeliveryStatus: deliveryData.status || "scheduled",
-              feedbackSendAt: deliveryData.sendAt || "",
-            });
-            await updateDoc(doc(db, SESSIONS, generated.sessionId), {
-              feedbackDeliveryStatus: deliveryData.status || "scheduled",
-              feedbackSendAt: deliveryData.sendAt || "",
-            });
-          } catch (deliveryError) {
-            generatedMap.set(row.rowNumber, {
-              ...generated,
-              feedbackDeliveryStatus: "failed",
-              feedbackDeliveryError: deliveryError.message || "Could not schedule Teams message.",
-            });
-            await updateDoc(doc(db, SESSIONS, generated.sessionId), {
-              feedbackDeliveryStatus: "failed",
-              feedbackDeliveryError: deliveryError.message || "Could not schedule Teams message.",
-            });
-          }
-        }
-
         const committedRowNumbers = new Set(chunk.map((row) => row.rowNumber));
         workingRows = workingRows.map((row) => committedRowNumbers.has(row.rowNumber)
           ? { ...row, ...(generatedMap.get(row.rowNumber) || {}) }
@@ -737,10 +670,8 @@ export default function Sessions() {
         completedAt: Timestamp.now(),
       });
 
-      const queuedMessages = [...generatedMap.values()].filter((item) => item.feedbackDeliveryStatus === "scheduled" || item.feedbackDeliveryStatus === "sent").length;
-      const unqueuedMessages = [...generatedMap.values()].filter((item) => item.feedbackDeliveryStatus === "failed" || item.feedbackDeliveryStatus === "not_scheduled").length;
       setMessage(
-        `Completed: ${generatedMap.size} feedback links generated; ${queuedMessages} Teams chat message(s) scheduled${unqueuedMessages ? `; ${unqueuedMessages} message(s) could not be scheduled` : ""}. Meeting settings verified for ${successfulSettings} of ${validRows.length} sessions${failedSettings ? `; ${failedSettings} meeting(s) need attention` : ""}.`
+        `Completed: ${generatedMap.size} feedback link(s) generated. Meeting settings verified for ${successfulSettings} of ${validRows.length} sessions${failedSettings ? `; ${failedSettings} meeting(s) need attention` : ""}. Use “Schedule Feedback Links in Teams Chat” to queue the messages.`
       );
     } catch (err) {
       console.error("[MAHE Session Workflow]", err);
@@ -748,6 +679,95 @@ export default function Sessions() {
     } finally {
       setGenerating(false);
       setSettingsProgress((current) => ({ ...current, currentSubject: "" }));
+    }
+  }
+
+  async function scheduleFeedbackLinks() {
+    resetMessages();
+    if (!generatedRows.length) {
+      setError("Generate feedback links before scheduling Teams messages.");
+      return;
+    }
+    setBackendBusy(true);
+    try {
+      await ensureBackgroundTeamsConnected();
+      const { getMaheMicrosoftAccessToken } = await import(
+        "../modules/teamsAttendance/maheMicrosoftAuth"
+      );
+      const accessToken = await getMaheMicrosoftAccessToken();
+      let scheduled = 0;
+      let failed = 0;
+      const updatedRows = [...previewRows];
+
+      for (const row of generatedRows) {
+        if (["scheduled", "sent"].includes(row.feedbackDeliveryStatus)) {
+          scheduled += 1;
+          continue;
+        }
+        const chatId = row.meetingSettingsResult?.chatThreadId || "";
+        if (!chatId || !row.sessionId || !row.feedbackUrl) {
+          failed += 1;
+          const errorText = !chatId
+            ? "Teams meeting chat ID is missing. Re-apply meeting settings."
+            : "Feedback session or link is missing.";
+          const idx = updatedRows.findIndex((item) => item.rowNumber === row.rowNumber);
+          if (idx >= 0) updatedRows[idx] = { ...updatedRows[idx], feedbackDeliveryStatus: "failed", feedbackDeliveryError: errorText };
+          continue;
+        }
+        try {
+          const response = await fetch(`${API_BASE_URL}/api/mahe/feedback-scheduler/jobs`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${accessToken}`,
+            },
+            body: JSON.stringify({
+              sessionId: row.sessionId,
+              chatId,
+              sessionName: row.sessionName,
+              sessionDateTime: row.sessionDateTime,
+              sessionEndDateTime: row.sessionEndDateTime,
+              feedbackUrl: row.feedbackUrl,
+            }),
+          });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+          const idx = updatedRows.findIndex((item) => item.rowNumber === row.rowNumber);
+          if (idx >= 0) updatedRows[idx] = {
+            ...updatedRows[idx],
+            feedbackDeliveryStatus: data.status || "scheduled",
+            feedbackSendAt: data.sendAt || "",
+            feedbackDeliveryError: "",
+          };
+          await updateDoc(doc(db, SESSIONS, row.sessionId), {
+            feedbackDeliveryStatus: data.status || "scheduled",
+            feedbackSendAt: data.sendAt || "",
+            feedbackDeliveryError: null,
+          });
+          scheduled += 1;
+        } catch (deliveryError) {
+          failed += 1;
+          const idx = updatedRows.findIndex((item) => item.rowNumber === row.rowNumber);
+          if (idx >= 0) updatedRows[idx] = {
+            ...updatedRows[idx],
+            feedbackDeliveryStatus: "failed",
+            feedbackDeliveryError: deliveryError.message || "Could not schedule Teams message.",
+          };
+          await updateDoc(doc(db, SESSIONS, row.sessionId), {
+            feedbackDeliveryStatus: "failed",
+            feedbackDeliveryError: deliveryError.message || "Could not schedule Teams message.",
+          });
+        }
+        setPreviewRows([...updatedRows]);
+      }
+
+      setPreviewRows(updatedRows);
+      await refreshBackendStatus().catch(() => {});
+      setMessage(`${scheduled} Teams feedback message(s) scheduled; ${failed} failed. Messages are set for 10 minutes before each session ends and will mention everyone in the meeting chat.`);
+    } catch (err) {
+      setError(`Could not schedule feedback messages: ${err.message || "Unknown error."}`);
+    } finally {
+      setBackendBusy(false);
     }
   }
 
@@ -839,7 +859,17 @@ export default function Sessions() {
                 className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
               >
                 {generating ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={13} />}
-                {allGenerated ? "Completed" : "Apply Meeting Settings & Generate Links"}
+                {allGenerated ? "Links Generated" : "Apply Meeting Settings & Generate Feedback Links"}
+              </button>
+            )}
+            {activeTab === "upload" && generatedRows.length > 0 && (
+              <button
+                onClick={scheduleFeedbackLinks}
+                disabled={backendBusy || generating || !generatedRows.some((row) => !["scheduled", "sent"].includes(row.feedbackDeliveryStatus))}
+                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {backendBusy ? <Loader2 size={13} className="animate-spin" /> : <MessageSquare size={13} />}
+                Schedule Feedback Links in Teams Chat
               </button>
             )}
 
@@ -917,40 +947,28 @@ export default function Sessions() {
         )}
       </div>
 
-      {/* ON-DEMAND FEEDBACK BACKEND */}
+      {/* AUTOMATIC FEEDBACK DELIVERY STATUS */}
       <div className="mt-2 shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <Power size={15} className={backendState.worker === "running" ? "text-emerald-600" : "text-slate-400"} />
-              <p className="text-[11px] font-bold text-slate-800">Feedback delivery backend</p>
+              <p className="text-[11px] font-bold text-slate-800">Automatic feedback delivery</p>
               <span className={`rounded-full px-2 py-0.5 text-[9px] font-bold ${backendState.worker === "running" ? "bg-emerald-100 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>
-                {backendState.worker === "running" ? "RUNNING" : backendState.desiredActive ? "RECONNECTING" : "STOPPED"}
+                {backendState.worker === "running" ? "RUNNING" : backendState.desiredActive ? "RECONNECTING" : "IDLE"}
               </span>
             </div>
             <p className="mt-0.5 text-[10px] text-slate-500">
-              {backgroundAuth.connected ? `Teams delivery connected${backgroundAuth.username ? ` · ${backgroundAuth.username}` : ""}` : "Background Teams account not connected"}
+              {backgroundAuth.connected
+                ? `Teams delivery connected${backgroundAuth.username ? ` · ${backgroundAuth.username}` : ""}`
+                : "Connect Teams delivery when you schedule feedback messages"}
               {` · Pending: ${(backendState.jobs?.scheduled || 0) + (backendState.jobs?.processing || 0)} · Sent: ${backendState.jobs?.sent || 0}`}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {!backgroundAuth.connected && (
-              <button onClick={handleBackgroundTeamsConnect} className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-100">
-                Connect Teams delivery
-              </button>
-            )}
-            {backendState.desiredActive ? (
-              <button onClick={handleStopBackend} disabled={backendBusy || (backendState.jobs?.scheduled || 0) + (backendState.jobs?.processing || 0) > 0} title="All pending feedback messages must be sent before stopping" className="inline-flex items-center gap-1 rounded-md bg-red-600 px-3 py-1.5 text-[10px] font-semibold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-40">
-                {backendBusy ? <Loader2 size={11} className="animate-spin" /> : <Square size={11} />} Stop backend
-              </button>
-            ) : (
-              <button onClick={handleStartBackend} disabled={backendBusy || !backgroundAuth.connected} className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-[10px] font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-40">
-                {backendBusy ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />} Start backend
-              </button>
-            )}
-          </div>
         </div>
-        <p className="mt-1.5 text-[9px] leading-4 text-slate-400">Keep this page open while delivery is active. Stop is disabled while feedback messages are pending.</p>
+        <p className="mt-1.5 text-[9px] leading-4 text-slate-400">
+          Upload the Excel file, apply meeting settings and generate links, then schedule the Teams chat messages. Delivery starts automatically when messages are queued.
+        </p>
       </div>
 
       {generating && (
@@ -1042,8 +1060,8 @@ export default function Sessions() {
                       <th className="p-2.5">Batch/Sem</th>
                       <th className="p-2.5">Faculty</th>
                       <th className="p-2.5">Link Status</th>
-                      <th className="p-2.5">Meeting Settings</th>
-                      <th className="p-2.5">Chat Delivery</th>
+                      <th className="p-2.5">Meeting Options Enabled</th>
+                      <th className="p-2.5">Feedback Link Scheduled</th>
                       <th className="p-2.5 text-right">Feedback Link</th>
                     </tr>
                   </thead>
